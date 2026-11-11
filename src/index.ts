@@ -1,7 +1,6 @@
 import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
-import multer from "multer";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { registerDynamicTools, getModulesStatus, allModules } from "./tools/index.js";
@@ -15,12 +14,6 @@ app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Multer storage for file ingest (e.g. Google Takeout raw upload)
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
-});
-
 interface ActiveSession {
   server: McpServer;
   transport: SSEServerTransport;
@@ -31,14 +24,14 @@ interface ActiveSession {
 const activeSessions = new Map<string, ActiveSession>();
 
 /**
- * Factory function to create and configure an MCP Server instance
+ * Factory function to create and configure an MCP Server instance per connection
  */
-function createConfiguredMcpServer(): {
+export function createConfiguredMcpServer(): {
   server: McpServer;
   registrationResult: ReturnType<typeof registerDynamicTools>;
 } {
   const server = new McpServer({
-    name: "modular-mcp-server",
+    name: "mcp-gemini",
     version: "1.0.0",
   });
 
@@ -46,28 +39,30 @@ function createConfiguredMcpServer(): {
   return { server, registrationResult };
 }
 
-// Server initial boot check
-console.log("--------------------------------------------------");
-console.log("Initializing Modular MCP Server...");
-console.log(`Port: ${PORT} | Environment: ${process.env.NODE_ENV || "development"}`);
+// Boot diagnostics
+console.log("==================================================");
+console.log("   🚀 Unified MCP-Gemini Server Initializing...   ");
+console.log(`Port: ${PORT} | Node: ${process.version} | Env: ${process.env.NODE_ENV || "development"}`);
+console.log("==================================================");
 const initialStatus = getModulesStatus();
-console.log("Module Availability Status:");
+console.log("Available Modules & Integrations:");
 for (const status of initialStatus) {
-  const state = status.enabled ? "✅ ENABLED" : "⚠️  DISABLED (Missing env)";
-  console.log(` - [${state}] ${status.name} (${status.id})`);
+  const badge = status.enabled ? "✅ ENABLED" : "⚠️  DISABLED (Missing credentials)";
+  console.log(` - [${badge}] ${status.name} (${status.id})`);
   if (!status.enabled) {
     console.log(`     Missing: ${status.missingEnv.join(", ")}`);
   }
 }
-console.log("--------------------------------------------------");
+console.log("==================================================");
 
-// Root endpoint: API overview
+// Root endpoint: API & MCP overview
 app.get("/", (_req: Request, res: Response) => {
   const modules = getModulesStatus();
   const enabledCount = modules.filter((m) => m.enabled).length;
 
   res.json({
-    name: "Modular Node.js TypeScript MCP Server",
+    name: "MCP-Gemini Unified Server",
+    description: "Model Context Protocol server for Google-Owned Apps and GitHub",
     version: "1.0.0",
     transport: "HTTP/SSE",
     uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
@@ -79,25 +74,24 @@ app.get("/", (_req: Request, res: Response) => {
     },
     endpoints: {
       sse: "GET /sse (MCP Server-Sent Events stream)",
-      messages: "POST /messages?sessionId=:id (MCP JSON-RPC message endpoint)",
-      health: "GET /health (Health & module diagnostics)",
-      takeoutIngest: "POST /api/ingest-takeout (Raw Takeout file or JSON upload)",
+      messages: "POST /messages?sessionId=:id (MCP JSON-RPC endpoint)",
+      health: "GET /health (Service and integration diagnostics)",
     },
     modules,
   });
 });
 
-// Health check endpoint (for Railway health checks and monitoring)
+// Health check endpoint (for Railway health checks and monitoring probes)
 app.get("/health", (_req: Request, res: Response) => {
   const modules = getModulesStatus();
   const enabledModules = modules.filter((m) => m.enabled).map((m) => m.id);
-  const disabledModules = modules.filter((m) => !m.enabled).map((m) => ({
-    id: m.id,
-    missingEnv: m.missingEnv,
-  }));
+  const disabledModules = modules
+    .filter((m) => !m.enabled)
+    .map((m) => ({ id: m.id, missing: m.missingEnv }));
 
   res.status(200).json({
     status: "ok",
+    service: "mcp-gemini",
     port: PORT,
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
@@ -131,7 +125,7 @@ app.get("/sse", async (req: Request, res: Response) => {
     });
 
     console.log(
-      `[MCP SSE] Session established: ${sessionId} (Active sessions: ${activeSessions.size}, Registered modules: ${registrationResult.registeredCount})`
+      `[MCP SSE] Session established: ${sessionId} (Active: ${activeSessions.size}, Registered modules: ${registrationResult.registeredCount})`
     );
 
     transport.onclose = () => {
@@ -180,91 +174,12 @@ app.post("/messages", async (req: Request, res: Response) => {
   }
 });
 
-/**
- * HTTP Endpoint: POST /api/ingest-takeout
- * Direct raw Google Takeout upload endpoint (accepts multipart/form-data file upload or raw JSON)
- */
-app.post(
-  "/api/ingest-takeout",
-  upload.single("file"),
-  async (req: Request, res: Response) => {
-    try {
-      let rawData: any;
-
-      if (req.file) {
-        const fileContent = req.file.buffer.toString("utf-8");
-        // Try parsing JSON or CSV
-        if (req.file.mimetype.includes("json") || req.file.originalname.endsWith(".json")) {
-          rawData = JSON.parse(fileContent);
-        } else if (req.file.originalname.endsWith(".csv")) {
-          // Simple CSV line parser for subscriptions.csv
-          const lines = fileContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
-          if (lines.length > 1) {
-            const headers = lines[0].split(",").map((h) => h.replace(/^"|"$/g, "").trim());
-            const items = lines.slice(1).map((line) => {
-              const values = line.split(",").map((v) => v.replace(/^"|"$/g, "").trim());
-              const obj: Record<string, string> = {};
-              headers.forEach((h, i) => {
-                obj[h] = values[i] || "";
-              });
-              return obj;
-            });
-            rawData = items;
-          } else {
-            rawData = [];
-          }
-        } else {
-          try {
-            rawData = JSON.parse(fileContent);
-          } catch {
-            res.status(400).json({ error: "Uploaded file could not be parsed as JSON or CSV" });
-            return;
-          }
-        }
-      } else if (req.body && (req.body.payload || Array.isArray(req.body))) {
-        rawData = req.body.payload || req.body;
-      } else {
-        res.status(400).json({
-          error: "No file or JSON payload provided. Upload a file via form field 'file' or post a JSON body.",
-        });
-        return;
-      }
-
-      // Check if YouTube module is available
-      const youtubeModuleStatus = getModulesStatus().find((m) => m.id === "youtube");
-      if (!youtubeModuleStatus?.enabled) {
-        res.status(503).json({
-          error: "YouTube integration is not enabled on this server.",
-          missingEnv: youtubeModuleStatus?.missingEnv,
-        });
-        return;
-      }
-
-      // We can invoke the youtube tool implementation directly or return the parsed data summary
-      res.status(200).json({
-        success: true,
-        message: "Google Takeout payload received and verified successfully.",
-        itemCount: Array.isArray(rawData) ? rawData.length : Object.keys(rawData).length,
-        sample: Array.isArray(rawData) ? rawData.slice(0, 3) : rawData,
-        instructions:
-          "To batch process this into YouTube subscriptions, call the 'youtube_import_takeout' tool via an MCP client connected to /sse.",
-      });
-    } catch (err: any) {
-      console.error("[Ingest Takeout] Error processing request:", err);
-      res.status(500).json({
-        error: "Failed to process Takeout file",
-        details: err.message || String(err),
-      });
-    }
-  }
-);
-
 // Catch-all 404 handler
 app.use((req: Request, res: Response) => {
   res.status(404).json({
     error: "Not Found",
     path: req.originalUrl,
-    availableEndpoints: ["/", "/health", "/sse", "/messages", "/api/ingest-takeout"],
+    availableEndpoints: ["/", "/health", "/sse", "/messages"],
   });
 });
 
@@ -277,14 +192,14 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-// Start listening
+// Start listening if not running under test import
 const server = app.listen(PORT, "0.0.0.0", () => {
-  console.log(`🚀 Modular MCP Server is running and listening on port ${PORT}`);
+  console.log(`🚀 MCP-Gemini Server is running and listening on port ${PORT}`);
   console.log(`👉 SSE Stream: http://localhost:${PORT}/sse`);
   console.log(`👉 Health Check: http://localhost:${PORT}/health`);
 });
 
-// Graceful shutdown
+// Graceful shutdown handling
 const shutdown = (signal: string) => {
   console.log(`Received ${signal}. Shutting down server gracefully...`);
   for (const [sessionId, session] of activeSessions.entries()) {
@@ -301,7 +216,6 @@ const shutdown = (signal: string) => {
     process.exit(0);
   });
 
-  // Force exit if not completed within 5s
   setTimeout(() => {
     console.error("Forced exit due to timeout.");
     process.exit(1);

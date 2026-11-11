@@ -1,65 +1,95 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { ToolModule, ModuleStatus } from "../types.js";
 
+export interface ToolModule {
+  id: string;
+  name: string;
+  description: string;
+  requiredEnv: string[];
+  isAvailable: () => boolean;
+  register: (server: McpServer) => void;
+}
+
+export interface ModuleStatus {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  requiredEnv: string[];
+  missingEnv: string[];
+}
+
+import { workspaceModule } from "./workspace.js";
 import { youtubeModule } from "./youtube.js";
+import { searchModule } from "./search.js";
+import { photosModule } from "./photos.js";
+import { adsModule } from "./ads.js";
+import { businessModule } from "./business.js";
 import { githubModule } from "./github.js";
-import { shopifyModule } from "./shopify.js";
-import { mondayModule } from "./monday.js";
-import { webflowModule } from "./webflow.js";
-import { wixModule } from "./wix.js";
-import { dropboxModule } from "./dropbox.js";
-import { canvaModule } from "./canva.js";
-import { googleBusinessModule } from "./google-business.js";
-import { googleAdsModule } from "./google-ads.js";
 
 export const allModules: ToolModule[] = [
+  workspaceModule,
   youtubeModule,
+  searchModule,
+  photosModule,
+  adsModule,
+  businessModule,
   githubModule,
-  shopifyModule,
-  mondayModule,
-  webflowModule,
-  wixModule,
-  dropboxModule,
-  canvaModule,
-  googleBusinessModule,
-  googleAdsModule,
 ];
 
 /**
- * Check which environment variables are missing for a given module
+ * Determine which environment variables are missing for a given module,
+ * accounting for Google OAuth fallback variables.
  */
-export function getMissingEnv(mod: ToolModule): string[] {
-  return mod.requiredEnv.filter((envVar) => {
-    const val = process.env[envVar];
-    return !val || val.trim() === "";
-  });
+export function getMissingEnvForModule(mod: ToolModule): string[] {
+  if (mod.isAvailable()) {
+    return [];
+  }
+
+  const missing: string[] = [];
+  for (const envVar of mod.requiredEnv) {
+    if (envVar === "GOOGLE_CLIENT_ID") {
+      if (!process.env.GOOGLE_CLIENT_ID && !process.env.YOUTUBE_CLIENT_ID) {
+        missing.push("GOOGLE_CLIENT_ID (or YOUTUBE_CLIENT_ID)");
+      }
+    } else if (envVar === "GOOGLE_CLIENT_SECRET") {
+      if (!process.env.GOOGLE_CLIENT_SECRET && !process.env.YOUTUBE_CLIENT_SECRET) {
+        missing.push("GOOGLE_CLIENT_SECRET (or YOUTUBE_CLIENT_SECRET)");
+      }
+    } else if (envVar === "GOOGLE_REFRESH_TOKEN") {
+      if (!process.env.GOOGLE_REFRESH_TOKEN && !process.env.YOUTUBE_REFRESH_TOKEN) {
+        missing.push("GOOGLE_REFRESH_TOKEN (or YOUTUBE_REFRESH_TOKEN)");
+      }
+    } else {
+      const val = process.env[envVar];
+      if (!val || val.trim() === "") {
+        missing.push(envVar);
+      }
+    }
+  }
+
+  return missing;
 }
 
 /**
- * Determine if a module is eligible for registration based on presence of all required env vars
- */
-export function isModuleEnabled(mod: ToolModule): boolean {
-  return getMissingEnv(mod).length === 0;
-}
-
-/**
- * Get the current registration status of all tool modules
+ * Get the status of all tool modules
  */
 export function getModulesStatus(): ModuleStatus[] {
   return allModules.map((mod) => {
-    const missing = getMissingEnv(mod);
+    const enabled = mod.isAvailable();
+    const missing = enabled ? [] : getMissingEnvForModule(mod);
     return {
       id: mod.id,
       name: mod.name,
       description: mod.description,
-      enabled: missing.length === 0,
+      enabled,
+      requiredEnv: mod.requiredEnv,
       missingEnv: missing,
     };
   });
 }
 
 /**
- * Dynamically register modules only if their environment variables exist
+ * Dynamically register modules only if their environment variables / availability check passes
  */
 export function registerDynamicTools(server: McpServer): {
   registeredCount: number;
@@ -72,8 +102,7 @@ export function registerDynamicTools(server: McpServer): {
   const skippedModules: string[] = [];
 
   for (const mod of allModules) {
-    const missing = getMissingEnv(mod);
-    if (missing.length === 0) {
+    if (mod.isAvailable()) {
       try {
         mod.register(server);
         registeredCount++;
@@ -83,9 +112,10 @@ export function registerDynamicTools(server: McpServer): {
         console.error(`[ToolLoader] [ERROR] Failed to register module '${mod.name}':`, err);
       }
     } else {
+      const missing = getMissingEnvForModule(mod);
       skippedModules.push(mod.id);
       console.log(
-        `[ToolLoader] [SKIPPED] Module '${mod.name}' (${mod.id}) - Missing environment variables: ${missing.join(", ")}`
+        `[ToolLoader] [SKIPPED] Module '${mod.name}' (${mod.id}) - Missing credentials: ${missing.join(", ")}`
       );
     }
   }
