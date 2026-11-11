@@ -93,15 +93,32 @@ class StreamableHttpTransport implements Transport {
   }
 }
 
-// ------------------------------------------------------------------
-// Streamable HTTP Endpoints (POST /mcp and POST /)
-// ------------------------------------------------------------------
-const handleHttpMcpRequest = async (req: Request, res: Response) => {
-  if (req.method === "OPTIONS") {
-    res.sendStatus(200);
-    return;
-  }
+// Handler for HTTP GET probes (returns 200 OK metadata)
+const handleGetProbe = (_req: Request, res: Response) => {
+  const modules = getModulesStatus();
+  const enabledCount = modules.filter((m) => m.enabled).length;
 
+  res.status(200).json({
+    name: "MCP-Gemini Unified Server",
+    description: "Model Context Protocol server for Google-Owned Apps and GitHub",
+    version: "1.0.0",
+    transport: "Streamable HTTP",
+    status: "ok",
+    uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+    endpoints: {
+      mcp: "POST /mcp or POST / (Streamable HTTP transport)",
+      health: "GET /health",
+    },
+    modulesSummary: {
+      total: modules.length,
+      enabled: enabledCount,
+      disabled: modules.length - enabledCount,
+    },
+  });
+};
+
+// Handler for HTTP POST MCP Requests
+const handlePostMcpRequest = async (req: Request, res: Response) => {
   try {
     const { server } = createConfiguredMcpServer();
     const transport = new StreamableHttpTransport(req, res);
@@ -124,8 +141,14 @@ const handleHttpMcpRequest = async (req: Request, res: Response) => {
   }
 };
 
-app.post("/mcp", handleHttpMcpRequest);
-app.post("/", handleHttpMcpRequest);
+// Route definitions for /mcp and /
+app.route("/mcp")
+  .get(handleGetProbe)
+  .post(handlePostMcpRequest);
+
+app.route("/")
+  .get(handleGetProbe)
+  .post(handlePostMcpRequest);
 
 // Health check endpoint
 app.get("/health", (_req: Request, res: Response) => {
@@ -142,29 +165,6 @@ app.get("/health", (_req: Request, res: Response) => {
       total: allModules.length,
       enabledCount: enabledModules.length,
       enabled: enabledModules,
-    },
-  });
-});
-
-// Root API overview
-app.get("/", (_req: Request, res: Response) => {
-  const modules = getModulesStatus();
-  const enabledCount = modules.filter((m) => m.enabled).length;
-
-  res.json({
-    name: "MCP-Gemini Unified Server",
-    description: "Model Context Protocol server for Google-Owned Apps and GitHub",
-    version: "1.0.0",
-    transport: "Streamable HTTP",
-    uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
-    endpoints: {
-      mcp: "POST /mcp or POST / (Streamable HTTP transport)",
-      health: "GET /health",
-    },
-    modulesSummary: {
-      total: modules.length,
-      enabled: enabledCount,
-      disabled: modules.length - enabledCount,
     },
   });
 });
