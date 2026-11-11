@@ -9,8 +9,15 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const startTime = Date.now();
 
-// Setup middleware
-app.use(cors());
+// 1. Setup CORS middleware for browser-based MCP clients & Gemini origin
+app.use(
+  cors({
+    origin: "*",
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-mcp-session-id"],
+  })
+);
+
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
@@ -81,7 +88,7 @@ app.get("/", (_req: Request, res: Response) => {
   });
 });
 
-// Health check endpoint (for Railway health checks and monitoring probes)
+// Health check endpoint
 app.get("/health", (_req: Request, res: Response) => {
   const modules = getModulesStatus();
   const enabledModules = modules.filter((m) => m.enabled).map((m) => m.id);
@@ -112,6 +119,15 @@ app.get("/health", (_req: Request, res: Response) => {
  */
 app.get("/sse", async (req: Request, res: Response) => {
   console.log(`[MCP SSE] Incoming connection from ${req.ip}`);
+
+  // Set SSE headers and disable Railway proxy buffering
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
 
   try {
     const { server, registrationResult } = createConfiguredMcpServer();
@@ -192,7 +208,7 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
-// Start listening if not running under test import
+// Start listening
 const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`🚀 MCP-Gemini Server is running and listening on port ${PORT}`);
   console.log(`👉 SSE Stream: http://localhost:${PORT}/sse`);
