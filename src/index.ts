@@ -2,28 +2,34 @@ import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { registerDynamicTools, getModulesStatus, allModules } from "./tools/index.js";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const startTime = Date.now();
 
-// Enable CORS for Gemini origin and browser MCP clients
+// Configure CORS for Gemini browser app origin
 app.use(
   cors({
     origin: "*",
     methods: ["GET", "POST", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "x-mcp-session-id", "Accept", "Mcp-Version"],
+    exposedHeaders: ["x-mcp-session-id"],
   })
 );
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-/**
- * Factory function to create and configure an MCP Server instance per request
- */
+interface ActiveSession {
+  server: McpServer;
+  transport: SSEServerTransport;
+  connectedAt: Date;
+}
+
+const activeSessions = new Map<string, ActiveSession>();
+
 export function createConfiguredMcpServer(): {
   server: McpServer;
   registrationResult: ReturnType<typeof registerDynamicTools>;
@@ -37,64 +43,91 @@ export function createConfiguredMcpServer(): {
   return { server, registrationResult };
 }
 
-/**
- * Native Streamable HTTP Transport implementation for Gemini Apps
- */
-class StreamableHttpTransport implements Transport {
-  onclose?: () => void;
-  onerror?: (error: Error) => void;
-  onmessage?: (message: any) => void;
-  private res: Response;
-  private isSseStream: boolean;
+// ------------------------------------------------------------------
+// SSE Connection Handler (GET /sse and GET /mcp)
+// ------------------------------------------------------------------
+const handleSseConnection = async (req: Request, res: Response) => {
+  console.log(`[MCP SSE] Connection attempt from ${req.ip}`);
 
-  constructor(req: Request, res: Response) {
-    this.res = res;
-    const accept = req.headers.accept || "";
-    this.isSseStream = accept.includes("text/event-stream");
-
-    if (this.isSseStream) {
-      this.res.setHeader("Content-Type", "text/event-stream");
-      this.res.setHeader("Cache-Control", "no-cache, no-transform");
-      this.res.setHeader("Connection", "keep-alive");
-      this.res.setHeader("X-Accel-Buffering", "no");
-      if (typeof this.res.flushHeaders === "function") {
-        this.res.flushHeaders();
-      }
-    }
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
   }
 
-  async start(): Promise<void> {}
+  try {
+    const { server, registrationResult } = createConfiguredMcpServer();
 
-  async send(message: any): Promise<void> {
-    if (this.isSseStream) {
-      this.res.write(`event: message\ndata: ${JSON.stringify(message)}\n\n`);
-      if (typeof (this.res as any).flush === "function") {
-        (this.res as any).flush();
-      }
-    } else {
-      if (!this.res.headersSent) {
-        this.res.setHeader("Content-Type", "application/json");
-        this.res.json(message);
-      }
+    // Dynamically build absolute message target URL for web clients
+    const host = req.get("host") || "web-production-de389ffc.up.railway.app";
+    const protocol = req.headers["x-forwarded-proto"] || "https";
+    const absoluteMessagesUrl = `${protocol}://${host}/messages`;
+
+    const transport = new SSEServerTransport(absoluteMessagesUrl, res);
+    const sessionId = transport.sessionId;
+
+    activeSessions.set(sessionId, {
+      server,
+      transport,
+      connectedAt: new Date(),
+    });
+
+    console.log(`[MCP SSE] Active session established: ${sessionId} (Tools: ${registrationResult.registeredCount})`);
+
+    transport.onclose = () => {
+      console.log(`[MCP SSE] Session closed: ${sessionId}`);
+      activeSessions.delete(sessionId);
+    };
+
+    transport.onerror = (err) => {
+      console.error(`[MCP SSE] Session error ${sessionId}:`, err);
+    };
+
+    await server.connect(transport);
+  } catch (error: any) {
+    console.error("[MCP SSE] Error during connection setup:", error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Failed to set up SSE transport", details: error.message });
     }
   }
+};
 
-  async close(): Promise<void> {
-    if (this.isSseStream && !this.res.writableEnded) {
-      this.res.end();
-    }
-    if (this.onclose) this.onclose();
+app.get("/sse", handleSseConnection);
+app.get("/mcp", handleSseConnection);
+
+// ------------------------------------------------------------------
+// JSON-RPC Message Receiver (POST /messages)
+// ------------------------------------------------------------------
+app.post("/messages", async (req: Request, res: Response) => {
+  const sessionId = req.query.sessionId as string;
+
+  if (!sessionId) {
+    res.status(400).json({ error: "Missing required 'sessionId' query parameter" });
+    return;
   }
 
-  receiveMessage(message: any) {
-    if (this.onmessage) {
-      this.onmessage(message);
+  const session = activeSessions.get(sessionId);
+  if (!session) {
+    res.status(404).json({ error: `Session not active or expired: ${sessionId}` });
+    return;
+  }
+
+  try {
+    await session.transport.handlePostMessage(req, res, req.body);
+  } catch (error: any) {
+    console.error(`[MCP SSE] Message handling error for ${sessionId}:`, error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Failed to process message", details: error.message });
     }
   }
-}
+});
 
-// Handler for HTTP GET probes (returns 200 OK metadata)
-const handleGetProbe = (_req: Request, res: Response) => {
+// ------------------------------------------------------------------
+// Health Diagnostics & Endpoint Info (GET / and GET /health)
+// ------------------------------------------------------------------
+const handleStatusJson = (_req: Request, res: Response) => {
   const modules = getModulesStatus();
   const enabledCount = modules.filter((m) => m.enabled).length;
 
@@ -102,11 +135,12 @@ const handleGetProbe = (_req: Request, res: Response) => {
     name: "MCP-Gemini Unified Server",
     description: "Model Context Protocol server for Google-Owned Apps and GitHub",
     version: "1.0.0",
-    transport: "Streamable HTTP",
-    status: "ok",
+    transport: "HTTP/SSE",
     uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+    activeSessions: activeSessions.size,
     endpoints: {
-      mcp: "POST /mcp or POST / (Streamable HTTP transport)",
+      sse: "GET /sse (MCP Server-Sent Events stream)",
+      messages: "POST /messages?sessionId=:id (MCP JSON-RPC endpoint)",
       health: "GET /health",
     },
     modulesSummary: {
@@ -117,40 +151,8 @@ const handleGetProbe = (_req: Request, res: Response) => {
   });
 };
 
-// Handler for HTTP POST MCP Requests
-const handlePostMcpRequest = async (req: Request, res: Response) => {
-  try {
-    const { server } = createConfiguredMcpServer();
-    const transport = new StreamableHttpTransport(req, res);
+app.get("/", handleStatusJson);
 
-    await server.connect(transport);
-    transport.receiveMessage(req.body);
-
-    if (!req.body?.id && !res.headersSent && !(req.headers.accept || "").includes("text/event-stream")) {
-      res.status(202).end();
-    }
-  } catch (error: any) {
-    console.error("[MCP HTTP] Error handling request:", error);
-    if (!res.headersSent) {
-      res.status(500).json({
-        jsonrpc: "2.0",
-        id: req.body?.id || null,
-        error: { code: -32603, message: error.message || "Internal server error" },
-      });
-    }
-  }
-};
-
-// Route definitions for /mcp and /
-app.route("/mcp")
-  .get(handleGetProbe)
-  .post(handlePostMcpRequest);
-
-app.route("/")
-  .get(handleGetProbe)
-  .post(handlePostMcpRequest);
-
-// Health check endpoint
 app.get("/health", (_req: Request, res: Response) => {
   const modules = getModulesStatus();
   const enabledModules = modules.filter((m) => m.enabled).map((m) => m.id);
@@ -160,35 +162,4 @@ app.get("/health", (_req: Request, res: Response) => {
     service: "mcp-gemini",
     port: PORT,
     timestamp: new Date().toISOString(),
-    uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
-    modules: {
-      total: allModules.length,
-      enabledCount: enabledModules.length,
-      enabled: enabledModules,
-    },
-  });
-});
-
-// Global error handler
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  console.error("[Express] Uncaught error:", err);
-  res.status(500).json({
-    error: "Internal Server Error",
-    message: err.message,
-  });
-});
-
-const server = app.listen(PORT, "0.0.0.0", () => {
-  console.log(`🚀 MCP-Gemini Server listening on port ${PORT}`);
-  console.log(`👉 Streamable HTTP Endpoint: http://localhost:${PORT}/mcp`);
-});
-
-const shutdown = (signal: string) => {
-  console.log(`Received ${signal}. Shutting down server...`);
-  server.close(() => process.exit(0));
-};
-
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
-
-export default app;
+    uptimeSeconds: Math.floor((Date.
