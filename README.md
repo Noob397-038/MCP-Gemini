@@ -1,6 +1,6 @@
 # Unified MCP-Gemini Server
 
-A production-grade, modular [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server built with **Node.js**, **TypeScript**, and **Express**. It communicates over the official HTTP/SSE transport specification and is pre-configured for one-click deployment on **Railway**.
+A production-grade, modular [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server built with **Node.js**, **TypeScript**, and **Express**. It communicates over the MCP Streamable HTTP transport (`POST /mcp`), is protected by a fail-closed bearer token, and is pre-configured for one-click deployment on **Railway**.
 
 This server is purpose-built to unify:
 1. **All Google-Owned Apps** (Gmail, Drive, Docs, Sheets, Calendar, Tasks, Contacts, YouTube Data, Uploads, Analytics, YouTube Music, Google Photos, Google Business Profile, Google Ads, and Custom Search) via unified auto-refreshing OAuth2.
@@ -86,7 +86,8 @@ Configure the following variables in your Railway deployment or local `.env` fil
 
 | Variable | Required / Fallback | Description |
 | :--- | :--- | :--- |
-| `PORT` | Optional (default: `3000`) | HTTP and SSE listening port |
+| `PORT` | Optional (default: `3000`) | HTTP listening port |
+| `MCP_AUTH_TOKEN` | **Required** | Shared secret clients must send. If unset, `/mcp` returns `503` (the server stays locked) |
 | `GITHUB_PAT` | Required for GitHub | Personal Access Token with `repo`, `workflow` scopes |
 | `GOOGLE_CLIENT_ID` | Fallback: `YOUTUBE_CLIENT_ID` | OAuth2 Client ID from Google Cloud Console |
 | `GOOGLE_CLIENT_SECRET` | Fallback: `YOUTUBE_CLIENT_SECRET` | OAuth2 Client Secret from Google Cloud Console |
@@ -213,19 +214,35 @@ npm start
 
 ## 🔌 MCP Client Connection
 
+The MCP endpoint is `POST /mcp`. Every request must carry `MCP_AUTH_TOKEN` as one of:
+
+- `Authorization: Bearer <token>`
+- `x-api-key: <token>`
+- `?key=<token>` query parameter (for clients that cannot set headers)
+
+Missing or wrong token returns `401`. A server with no token configured returns `503`.
+
 ### Claude Desktop (`claude_desktop_config.json`)
 ```json
 {
   "mcpServers": {
     "mcp-gemini": {
-      "url": "https://<your-railway-app>.up.railway.app/sse"
+      "url": "https://<your-railway-app>.up.railway.app/mcp",
+      "headers": { "Authorization": "Bearer <your-MCP_AUTH_TOKEN>" }
     }
   }
 }
 ```
 
-### Cursor / Any SSE-compatible MCP Client
-Connect via SSE endpoint:
-```
-https://<your-railway-app>.up.railway.app/sse
-```
+### Cursor / Any Streamable-HTTP MCP client
+Point the client at `https://<your-railway-app>.up.railway.app/mcp` and send the token as a header.
+
+`GET /health` returns basic status; with the token it also lists enabled modules.
+
+---
+
+## 👤 Author
+
+Syed Hasibul Alam Siam. Supply chain management graduate focused on AI and automation. [Portfolio](https://noob397-038.github.io/Hasibul_Alam_Siam/)
+
+&copy; 2026 Syed Hasibul Alam Siam
